@@ -18,6 +18,8 @@ interface Internals {
   updateStatus: () => void;
   registerEvents: () => void;
   recentEvents: Array<{ kind: string; data?: Record<string, unknown> }>;
+  sessionLifetime: { activate(): void };
+  paused: boolean;
 }
 
 afterEach(async () => {
@@ -39,10 +41,13 @@ async function harness(heartbeatTools: string[]) {
   await configStore.reload();
 
   const handlers = new Map<string, Handler>();
+  const appendEntry = vi.fn();
   const runtime = new ShadowMindRuntime({
     on: (name: string, handler: Handler) => handlers.set(name, handler),
+    appendEntry,
   } as unknown as ExtensionAPI);
   const internals = runtime as unknown as Internals;
+  internals.sessionLifetime.activate();
   internals.configStore = configStore;
   internals.registry = registry;
   const random = vi.fn(() => 0.1);
@@ -52,7 +57,7 @@ async function harness(heartbeatTools: string[]) {
   const reload = vi.spyOn(configStore, "reload");
   const ctx = { model: { provider: "openai", id: "test" } } as ExtensionContext;
   const turn = (tools: string[]) => handlers.get("turn_end")!({ toolResults: tools.map((toolName) => ({ toolName })) }, ctx);
-  return { configStore, internals, reload, random, save, turn };
+  return { configStore, internals, reload, random, save, turn, appendEntry, handlers, ctx };
 }
 
 describe("heartbeat configuration refresh", () => {
@@ -111,5 +116,29 @@ describe("heartbeat configuration refresh", () => {
     expect(h.configStore.error).toBeDefined();
     expect(h.internals.recentEvents.at(-1)?.data?.reason).toBe("tool-filtered");
     expect(h.random).not.toHaveBeenCalled();
+  });
+  it("keeps repeated skipped heartbeats and final reviews out of session persistence", async () => {
+    const h = await harness(["read"]);
+    h.internals.paused = true;
+    for (let i = 0; i < 50; i += 1) {
+      await h.turn(["read"]);
+      await h.handlers.get("agent_end")!({ messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] }, h.ctx);
+      await h.handlers.get("agent_settled")!({}, h.ctx);
+    }
+    expect(h.appendEntry).not.toHaveBeenCalled();
+    expect(h.internals.recentEvents).toEqual([]);
+    expect(h.reload).not.toHaveBeenCalled();
+    h.internals.paused = false;
+    await h.turn(["read"]);
+    expect(h.appendEntry).toHaveBeenCalledOnce();
+    expect(h.appendEntry).toHaveBeenCalledWith("shadow-mind-event", expect.objectContaining({ kind: "heartbeat" }));
+  });
+
+  it("does not persist idle text-only turns and absent final replies", async () => {
+    const h = await harness([]);
+    await h.turn([]);
+    await h.handlers.get("agent_settled")!({}, h.ctx);
+    expect(h.appendEntry).not.toHaveBeenCalled();
+    expect(h.internals.recentEvents.map((event) => event.data?.reason)).toEqual(["no-tool-activity", "no-final-assistant-text"]);
   });
 });

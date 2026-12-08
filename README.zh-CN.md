@@ -98,6 +98,8 @@ Shadow 会话加载的扩展与 Main 相同，只去掉本插件和 `excluded_ex
 
 按 `F6` 或 `Alt+S` 可以暂停或恢复当前 Session 的 Shadow Mind。macOS 上可能需要按 `Fn+F6`；`Alt+S` 对应 `Option+S`，是否生效取决于终端的 Option 键映射。暂停时底部状态显示为 `🐙 Paused`，不再显示没有信息量的零计数。使用 `/shadow` 显示或隐藏状态面板，`/shadow status` 查看摘要，也可以通过 `/shadow toggle`、`/shadow pause` 和 `/shadow resume` 控制状态。TUI 模式下，`/shadow reports` 直接打开限高、可滚动的查看器，展示最近交付的 5 份报告，独立于最近运行列表。使用 ↑/↓、PageUp/PageDown 或 Home/End 滚动，Escape 或 `/shadow reports hide` 关闭。查看器显示打开时的快照，重新打开可查看新报告。报告历史仅保留在当前 Session 内存中，切换会话或 reload 时清空；已持久化的报告仍可在对话记录中查看。状态面板保持简短摘要。管理工具可以查询、创建、更新、启用、禁用和删除 Shadow Mind，以及读取或修改全局配置。所有写操作都需要用户确认。
 
+暂停/关闭后不再生成或写入任何 `shadow-mind-event`，也不补发迟到的运行结果或报告；实际任务仍会取消，已经发生的用量仍正常结算。Pi Web 会话会在初始化记录之前恢复自己的开关快照（没有记录时默认关闭），独立 TUI/CLI 保持原有默认行为。重新开启后正常记录真实事件；开启期间的“心跳跳过”和“最终检查跳过”只留在最多 20 条的内存诊断列表里。已有会话历史不改写。
+
 ## 在 DSH 中使用
 
 如果希望在 DSH 中使用 Shadow Mind，请前往 [`whutzefengxie-ops/dsh-shadow-mind`](https://github.com/whutzefengxie-ops/dsh-shadow-mind)。该项目提供了面向 DSH 的集成实现。

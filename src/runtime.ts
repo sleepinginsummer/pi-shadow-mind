@@ -19,6 +19,8 @@ import { ShadowRegistry } from "./registry.js";
 import { ReportBatcher, formatReportBatch } from "./report-batcher.js";
 import { ReportBrowser } from "./report-browser.js";
 import { createRandom } from "./random.js";
+import { shouldPersistRuntimeEvent } from "./runtime-event-persistence.js";
+import { readPiWebSessionPaused } from "./pi-web-session-state.js";
 import { buildShadowSessionContext } from "./acp-projection.js";
 import {
   decideFinalResponse,
@@ -142,6 +144,8 @@ export class ShadowMindRuntime {
   private registerEvents(): void {
     this.pi.on("session_start", async (_event, ctx) => {
       this.sessionLifetime.activate();
+      const restoredPause = readPiWebSessionPaused(ctx);
+      if (restoredPause !== undefined) this.paused = restoredPause;
       this.latestContext = ctx;
       this.modelCalls = 0;
       this.completedWithFinalText = false;
@@ -176,6 +180,7 @@ export class ShadowMindRuntime {
 
     this.pi.on("turn_end", async (event, ctx) => {
       this.latestContext = ctx;
+      if (this.paused) return;
       const toolResults = event.toolResults ?? [];
       const executedTools = extractToolNames(toolResults);
       if (executedTools.size === 0) {
@@ -190,11 +195,12 @@ export class ShadowMindRuntime {
 
     this.pi.on("agent_end", (event, ctx) => {
       this.latestContext = ctx;
-      this.completedWithFinalText = shouldEvaluateFinalResponse(event.messages);
+      this.completedWithFinalText = !this.paused && shouldEvaluateFinalResponse(event.messages);
     });
 
     this.pi.on("agent_settled", async (_event, ctx) => {
       this.latestContext = ctx;
+      if (this.paused) { this.completedWithFinalText = false; return; }
       if (!this.completedWithFinalText) {
         this.record("final-response-skipped", {
           reason: "no-final-assistant-text",
@@ -482,6 +488,8 @@ export class ShadowMindRuntime {
         this.active.delete(runId);
         this.completionReview.slotAvailable();
         this.completionReview.complete(activeRun?.completionReview);
+        // 清理仍要执行；用启动时的代次判定，避免恢复后补写旧任务错误。
+        if (runEpoch !== this.epoch) return;
         this.record("run-end", {
           runId,
           shadowId: shadow.id,
@@ -522,13 +530,14 @@ export class ShadowMindRuntime {
   }
 
   private acceptReport(report: ShadowReport): void {
-    if (report.epoch !== this.epoch) return;
+    if (this.paused || report.epoch !== this.epoch) return;
     this.batcher.add(report);
   }
 
   private async deliverReports(
     reports: readonly ShadowReport[],
   ): Promise<void> {
+    if (this.paused) return;
     const current = reports.filter((report) => report.epoch === this.epoch);
     if (!current.length) return;
     const content = formatReportBatch(current);
@@ -605,6 +614,8 @@ export class ShadowMindRuntime {
   }
 
   private record(kind: string, data?: Record<string, unknown>): void {
+    // 关闭后连内存诊断也不产生；实际取消与用量结算独立执行。
+    if (this.paused) return;
     const event: RuntimeEvent = {
       at: new Date().toISOString(),
       kind,
@@ -613,14 +624,20 @@ export class ShadowMindRuntime {
     };
     this.recentEvents.push(event);
     if (this.recentEvents.length > 20) this.recentEvents.shift();
+    if (!shouldPersistRuntimeEvent(kind)) return;
     this.sessionLifetime.run(() =>
       this.pi.appendEntry("shadow-mind-event", event),
     );
   }
 
   private setPaused(paused: boolean, ctx: ExtensionContext): void {
+    const wasPaused = this.paused;
     this.paused = paused;
-    if (paused) this.abortAll("paused");
+    if (paused) {
+      if (!wasPaused) this.epoch += 1;
+      this.completedWithFinalText = false;
+      this.abortAll("paused");
+    }
     ctx.ui.notify(
       paused ? "Shadow Mind paused" : "Shadow Mind resumed",
       "info",
