@@ -20,7 +20,11 @@ import { ReportBatcher, formatReportBatch } from "./report-batcher.js";
 import { ReportBrowser } from "./report-browser.js";
 import { createRandom } from "./random.js";
 import { shouldPersistRuntimeEvent } from "./runtime-event-persistence.js";
-import { readPiWebSessionPaused } from "./pi-web-session-state.js";
+import {
+  readPiWebSessionPaused,
+  readPiWebSessionStatePaused,
+} from "./pi-web-session-state.js";
+import { SessionInitialization } from "./session-initialization.js";
 import { buildShadowSessionContext } from "./acp-projection.js";
 import {
   decideFinalResponse,
@@ -75,6 +79,10 @@ interface PendingFinalRun extends Omit<ShadowLaunch, "completionReview"> {
   epoch: number;
   shadowId: string;
 }
+interface SessionReady {
+  ready: boolean;
+  snapshot?: RegistrySnapshot;
+}
 
 export class ShadowMindRuntime {
   private readonly agentDir = getAgentDir();
@@ -110,6 +118,7 @@ export class ShadowMindRuntime {
   private readonly reports = new ReportBrowser();
   private readonly batcher: ReportBatcher;
   private readonly sessionLifetime = new SessionLifetime();
+  private readonly sessionInitialization = new SessionInitialization();
   private epoch = 0;
   private modelCalls = 0;
   private paused = false;
@@ -144,8 +153,10 @@ export class ShadowMindRuntime {
   private registerEvents(): void {
     this.pi.on("session_start", async (_event, ctx) => {
       this.sessionLifetime.activate();
-      const restoredPause = readPiWebSessionPaused(ctx);
-      if (restoredPause !== undefined) this.paused = restoredPause;
+      const generation = this.sessionInitialization.beginSession();
+      const restoredPause =
+        readPiWebSessionStatePaused(ctx) ?? readPiWebSessionPaused(ctx);
+      this.paused = restoredPause ?? false;
       this.latestContext = ctx;
       this.modelCalls = 0;
       this.completedWithFinalText = false;
@@ -153,15 +164,20 @@ export class ShadowMindRuntime {
       this.sessionUsage = zeroUsage();
       this.recentRuns.length = 0;
       this.reports.reset();
-      await this.configStore.initialize();
-      await this.usageStore.initialize();
-      this.random = createRandom(this.configStore.current.randomSeed);
-      await this.registry.initialize();
-      await this.refresh(ctx);
-      this.record("session-config", {
-        randomSeed: this.configStore.current.randomSeed ?? "random",
-      });
-      this.updateStatus(ctx);
+      this.diagnostics = [];
+      this.shadowCount = 0;
+      // 暂停期间不初始化配置、用量和 registry，也不写会话事件；等恢复或明确使用时再做一次。
+      if (this.paused) {
+        this.updateStatus(ctx);
+        return;
+      }
+      // Pi Web 在 session_start 完成后才调用 pause；初始状态未知时先延迟读盘，
+      // 由随后的 pause 保持关闭，或在首次调度/恢复时初始化。
+      if (restoredPause === undefined && ctx.mode === "rpc") {
+        this.updateStatus(ctx);
+        return;
+      }
+      await this.ensureSessionInitialized(ctx, generation);
     });
 
     this.pi.on("input", (event, ctx) => {
@@ -213,6 +229,7 @@ export class ShadowMindRuntime {
 
     this.pi.on("session_shutdown", async (event, ctx) => {
       this.latestContext = ctx;
+      this.sessionInitialization.endSession();
       if (
         event.reason === "quit" &&
         (ctx.mode === "print" || ctx.mode === "json")
@@ -243,20 +260,20 @@ export class ShadowMindRuntime {
         this.latestContext = ctx;
         const command = args.trim().toLowerCase();
         if (command === "pause") {
-          this.setPaused(true, ctx);
+          await this.setPaused(true, ctx);
           return;
         }
         if (command === "resume") {
-          this.setPaused(false, ctx);
+          await this.setPaused(false, ctx);
           return;
         }
         if (command === "toggle") {
-          this.setPaused(!this.paused, ctx);
+          await this.setPaused(!this.paused, ctx);
           return;
         }
         if (await this.reports.handleCommand(command, ctx)) return;
         if (command === "status") {
-          await this.refresh(ctx);
+          await this.refreshForUi(ctx);
           ctx.ui.notify(
             this.statusLines().join("\n"),
             this.diagnostics.length ? "warning" : "info",
@@ -265,7 +282,7 @@ export class ShadowMindRuntime {
           this.panelVisible = false;
           ctx.ui.setWidget("shadow-mind-panel", undefined);
         } else {
-          await this.refresh(ctx);
+          await this.refreshForUi(ctx);
           this.panelVisible = !this.panelVisible;
         }
         this.updateStatus(ctx);
@@ -275,9 +292,9 @@ export class ShadowMindRuntime {
     for (const shortcut of ["f6", "alt+s"] as const) {
       this.pi.registerShortcut(shortcut, {
         description: "Pause or resume Shadow Mind",
-        handler: (ctx) => {
+        handler: async (ctx) => {
           this.latestContext = ctx;
-          this.setPaused(!this.paused, ctx);
+          await this.setPaused(!this.paused, ctx);
         },
       });
     }
@@ -299,7 +316,9 @@ export class ShadowMindRuntime {
     ctx: ExtensionContext,
     executedTools: ReadonlySet<string>,
   ): Promise<void> {
-    const snapshot = await this.refresh(ctx);
+    const ready = await this.ensureSessionInitialized(ctx);
+    if (!ready.ready) return;
+    const snapshot = ready.snapshot ?? (await this.refresh(ctx));
     const config = this.configStore.current;
     if (!shouldEvaluateHeartbeat(executedTools, config.heartbeatTools)) {
       this.record("heartbeat-skipped", {
@@ -373,7 +392,9 @@ export class ShadowMindRuntime {
       return;
     }
     const request = this.completionReview.begin(this.epoch);
-    const snapshot = await this.refresh(ctx);
+    const ready = await this.ensureSessionInitialized(ctx);
+    if (!ready.ready) return;
+    const snapshot = ready.snapshot ?? (await this.refresh(ctx));
     if (!this.completionReview.isCurrent(request)) {
       this.record("final-response-skipped", { reason: "superseded" });
       return;
@@ -565,9 +586,14 @@ export class ShadowMindRuntime {
     if (delivered) this.reports.add(current);
   }
 
-  private async refresh(ctx: ExtensionContext): Promise<RegistrySnapshot> {
+  private async refresh(
+    ctx: ExtensionContext,
+    guard: () => boolean = () => true,
+  ): Promise<RegistrySnapshot> {
     const config = await this.configStore.reload();
+    if (!guard()) return { shadows: [], diagnostics: [] };
     const registry = await this.registry.load();
+    if (!guard()) return registry;
     this.batcher.setWindow(config.config.resultBatchWindowMs);
     this.shadowCount = registry.shadows.length;
     this.diagnostics = [
@@ -580,11 +606,62 @@ export class ShadowMindRuntime {
     return registry;
   }
 
+  private async refreshForUi(ctx: ExtensionContext): Promise<void> {
+    if (this.sessionInitialization.isInitialized()) {
+      await this.refresh(ctx);
+      return;
+    }
+    if (this.paused) return;
+    await this.ensureSessionInitialized(ctx);
+  }
+
+  /**
+   * 暂停期间不读盘；恢复、首次调度或会话启动时只初始化一次。
+   * 同一会话的并发调用共享初始化任务，暂停或会话切换会取消未完成的任务。
+   */
+  private async ensureSessionInitialized(
+    ctx: ExtensionContext,
+    generation = this.sessionInitialization.currentGeneration,
+  ): Promise<SessionReady> {
+    if (!this.sessionInitialization.isCurrent(generation)) return { ready: false };
+    const result = await this.sessionInitialization.ensure<RegistrySnapshot | undefined>(
+      async (guard) => {
+        await this.configStore.initialize();
+        if (!guard()) return undefined;
+        await this.usageStore.initialize();
+        if (!guard()) return undefined;
+        this.random = createRandom(this.configStore.current.randomSeed);
+        const snapshot = await this.refresh(ctx, guard);
+        if (!guard()) return undefined;
+        if (
+          this.sessionInitialization.needsConfigRecord(generation) &&
+          !this.paused
+        ) {
+          this.record("session-config", {
+            randomSeed: this.configStore.current.randomSeed ?? "random",
+          });
+          this.sessionInitialization.markConfigRecorded(generation);
+        }
+        this.updateStatus(ctx);
+        return snapshot;
+      },
+      () =>
+        !this.paused &&
+        this.sessionInitialization.isCurrent(generation) &&
+        this.sessionLifetime.isActive,
+    );
+    if (!result.initialized) return { ready: false };
+    return { ready: true, snapshot: result.value };
+  }
+
   private abortAll(reason: string): void {
     this.runner.abortAll();
     this.completionReview.invalidate();
     this.batcher.clear();
-    this.record("runs-aborted", { reason, count: this.active.size });
+    // 尚未初始化的延迟会话不应在暂停或关闭时产生任何持久事件。
+    if (this.sessionInitialization.isInitialized()) {
+      this.record("runs-aborted", { reason, count: this.active.size });
+    }
   }
 
   private async drainHeadless(ctx: ExtensionContext): Promise<void> {
@@ -630,12 +707,20 @@ export class ShadowMindRuntime {
     );
   }
 
-  private setPaused(paused: boolean, ctx: ExtensionContext): void {
-    const wasPaused = this.paused;
+  private async setPaused(
+    paused: boolean,
+    ctx: ExtensionContext,
+  ): Promise<void> {
+    if (this.paused === paused) {
+      if (!paused) await this.ensureSessionInitialized(ctx);
+      else this.updateStatus(ctx);
+      return;
+    }
     this.paused = paused;
     if (paused) {
-      if (!wasPaused) this.epoch += 1;
+      this.epoch += 1;
       this.completedWithFinalText = false;
+      this.sessionInitialization.cancelPending();
       this.abortAll("paused");
     }
     ctx.ui.notify(
@@ -643,6 +728,7 @@ export class ShadowMindRuntime {
       "info",
     );
     this.updateStatus(ctx);
+    if (!paused) await this.ensureSessionInitialized(ctx);
   }
 
   private updateStatus(ctx: ExtensionContext): void {

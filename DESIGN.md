@@ -167,7 +167,7 @@ report_to_main({ content: "..." })
 
 所有 Shadow 都记录轻量运行事件，包括激活、沉默、上报、超时、中止、耗时、执行模型以及工具使用摘要。工具摘要只记录工具名、调用次数和成功/失败统计，不保存参数或结果。事件作为自定义 entries 写入当前 Main Session，随会话持久化和恢复，但不参与 Main 的模型上下文。
 
-每次 Main `turn_end` 都会写入一条轻量调度事件。没有工具活动的纯文本轮次记录为跳过；符合条件的轮次记录 heartbeat 随机值与是否触发，触发后再记录候选 Shadow、各自随机值、概率命中项、模型过滤、运行中排除、并发槽位裁剪和最终激活项。事件不保存 Main 或 Shadow 上下文，用于完整复盘调度决策。
+每次 Main `turn_end` 都会在内存中记录一条轻量调度事件（最多保留最近 20 条诊断）。没有工具活动的纯文本轮次记录为跳过；符合条件的轮次记录 heartbeat 随机值与是否触发，触发后再记录候选 Shadow、各自随机值、概率命中项、模型过滤、运行中排除、并发槽位裁剪和最终激活项。事件不保存 Main 或 Shadow 上下文，用于完整复盘调度决策。`heartbeat-skipped` 与 `final-response-skipped` 只保留在内存诊断中，不写入会话文件；实际运行、调度结果和配置初始化等事件才作为自定义 entries 落盘。暂停状态不记录任何事件。
 
 `/shadow` 打开统一状态面板，展示当前 Session 的暂停状态、有效与无效 Shadow、正在运行的实例、最近事件和实际生效配置；`/shadow status` 提供对应的摘要视图。面板负责运行观察，Shadow Markdown 通过文件或管理工具编辑。
 
@@ -441,7 +441,7 @@ Shadow 的临时 AgentSession 不跨激活复用，也不写回记忆。
 
 轻量事件属于运行观测数据，不参与任何 Agent 的上下文。`debug: true` 产生的完整 Session 日志也只用于调试，不会成为后续 Shadow 的记忆。
 
-插件提供 `Alt+S` 快捷键以及 `/shadow toggle`、`/shadow pause`、`/shadow resume` 命令，控制当前 Main Session 是否继续产生 heartbeat 或 final-response 检查，不修改全局 Shadow Markdown。执行 pause 时立即中止当前 Session 已运行的 Shadow、清空排队检查和尚未发送的聚合结果并释放并发槽位；resume 后恢复后续调度。暂停时底部状态固定显示 `🐙 Paused`，不展示恒为零的运行数量。
+插件提供 `Alt+S` 快捷键以及 `/shadow toggle`、`/shadow pause`、`/shadow resume` 命令，控制当前 Main Session 是否继续产生 heartbeat 或 final-response 检查，不修改全局 Shadow Markdown。执行 pause 时立即中止当前 Session 已运行的 Shadow、清空排队检查和尚未发送的聚合结果并释放并发槽位；resume 后恢复后续调度。暂停时底部状态固定显示 `🐙 Paused`，不展示恒为零的运行数量。暂停或 Pi Web 默认关闭期间不初始化配置、用量与 registry，也不写入任何 `shadow-mind-event`；初始化延迟到恢复、首次调度或显式查询时执行一次。同一会话的并发初始化共享同一任务，暂停、会话关闭或 reload 会取消未完成的任务，旧代次的结果不能更新新会话或界面状态。恢复后再次暂停/恢复不重复初始化，只有首次成功初始化时记录 `session-config`。独立 TUI/CLI 保持默认开启并在 `session_start` 立即初始化；Pi Web 会话通过 `pi-web-shadow-mind-state` 自定义 entry（`{ enabled: boolean }`，无记录默认关闭）恢复开关，无法判断 RPC 初始状态时先延迟读盘，因此 Pi Web 在 `session_start` 之后才调用的 `pause` 也不会触发无用 IO。
 
 报告查看由独立的 ReportBrowser 拥有命令、查看器生命周期与最近交付历史，Runtime 只转发交付结果、命令和会话重置。历史按交付顺序保留最近 5 份报告及其交付时间，与最近运行列表独立。TUI 中 `/shadow reports` 直接打开完整正文快照，查看器按终端尺寸限高并支持逐行、翻页及首尾滚动；Escape 或 `/shadow reports hide` 关闭。状态面板继续展示紧凑运行摘要。报告查看只使用当前 Session 的内存历史，切换会话或 reload 时关闭查看器并清空历史；持久化报告由原有会话记录承载。
 
@@ -484,7 +484,8 @@ Shadow 的临时 AgentSession 不跨激活复用，也不写回记忆。
 - 使用 epoch 丢弃跨用户任务的迟到结果；
 - 新 epoch 开始时立即中止旧 epoch 的 Shadow 并释放资源；
 - 用户手动中止 Main 时同步停止当前 epoch 的 Shadow；
-- 支持按 Main Session 暂停和恢复整个 Shadow 系统。
+- 支持按 Main Session 暂停和恢复整个 Shadow 系统；
+- 暂停或默认关闭时延迟配置、用量和 registry 初始化，恢复后按需初始化一次并隔离并发/重载的旧任务。
 
 ## 9. 验证方式
 

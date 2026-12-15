@@ -73,3 +73,9 @@
 - 发生：同时安装 Run 归档扩展 pi-experiencev2 时，用户归档的 1098 个 Run 里有 381 个（35%）来自 Shadow 会话，缺摘要率 21.0%，高于用户会话的 9.3%；摘要成功的 301 条也按 Main 的目标撰写，再因为 Shadow 只回 `NOT_RELEVANT` 判成任务未完成，在归档列表里与用户 Run 混排。Shadow 会话不走 CLI 的 `session_start` / `session_shutdown`，这类扩展的关闭路径也不触发，归档 `writers` 表残留 26 条记录。
 - 分析：Shadow 的结论本来就通过 `report_to_main` 进入 Main 会话记录，381 次运行只有 8 次产出报告，单独归档价值接近零。整体关闭扩展不可行，provider 扩展要提供模型。因此按名单排除，默认排除 `pi-experiencev2`，写 `[]` 恢复原状。匹配只能基于扩展文件路径：`DefaultResourceLoader` 先调用 `extensionsOverride`，再调用 `applyExtensionSourceInfo`，回调拿到的 `sourceInfo` 还是 `source: "local"` / `origin: "top-level"` 的占位值，`baseDir` 指向文件所在目录而非包根。包名改从文件向上最近的 `package.json` 读取，遇到 `node_modules` 或 home 目录即停，`index.js` 这类入口文件名不作为标识，避免一个通用词排除掉所有打包扩展。
 - 改变：新增 `excluded_extensions` 配置与 `src/extension-filter.ts`（`isSelfExtension` 一并迁入），`bootstrapSession` 的 `extensionsOverride` 同时应用两个判据。实测对照：`excluded_extensions: []` 时归档 2 条 Run 且残留 1 条 writer，默认值下归档 1 条、writer 0 条，同一次运行的 Shadow debug 日志与 usage 证明 Shadow 确实执行过。
+
+## 2026-12-15 · 暂停与 Pi Web 默认关闭时延迟初始化
+
+- 发生：Pi Web 默认关闭 Shadow Mind，且宿主在 `session_start` 完成后才调用 `pause`；旧实现即使已恢复暂停状态，仍会在 `session_start` 读取/创建 `config.json`、加载用量与 registry，并写入会话事件。
+- 分析：这些 IO 在默认关闭时没有消费方；只在 `session_start` 判断暂停会漏掉稍后到达的 `pause`，异步初始化、恢复与 reload 还可能互相覆盖事件和就绪状态。
+- 改变：独立 `SessionInitialization` 管理会话代次、取消令牌、共享初始化 Promise 与配置记录；暂停/默认关闭跳过初始化，恢复或首次调度时延迟初始化一次，Pi Web 在 `session_start` 后到达的 `pause` 仍保持零 IO。CLI/TUI 保持原有立即初始化；并发恢复共享任务，暂停、关闭和 reload 取消在途任务，旧代次不写事件、不更新状态。补充真实临时目录链路测试与正常成功不重复初始化用例。

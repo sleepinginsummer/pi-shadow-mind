@@ -14,6 +14,7 @@ type Handler = (event: unknown, ctx: ExtensionContext) => Promise<void>;
 interface Internals {
   configStore: ConfigStore;
   registry: ShadowRegistry;
+  usageStore: { initialize(): Promise<void> };
   random: () => number;
   updateStatus: () => void;
   registerEvents: () => void;
@@ -47,15 +48,25 @@ async function harness(heartbeatTools: string[]) {
     appendEntry,
   } as unknown as ExtensionAPI);
   const internals = runtime as unknown as Internals;
-  internals.sessionLifetime.activate();
   internals.configStore = configStore;
   internals.registry = registry;
+  vi.spyOn(internals.configStore, "initialize").mockResolvedValue(undefined);
+  vi.spyOn(internals.registry, "initialize").mockResolvedValue(undefined);
+  vi.spyOn(internals.usageStore, "initialize").mockResolvedValue(undefined);
+  internals.updateStatus = vi.fn();
+  internals.registerEvents();
+  const ctx = {
+    mode: "tui",
+    model: { provider: "openai", id: "test" },
+    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
+  } as unknown as ExtensionContext;
+  await handlers.get("session_start")!({}, ctx);
+  appendEntry.mockClear();
+  internals.recentEvents.length = 0;
   const random = vi.fn(() => 0.1);
   internals.random = random;
   internals.updateStatus = vi.fn();
-  internals.registerEvents();
   const reload = vi.spyOn(configStore, "reload");
-  const ctx = { model: { provider: "openai", id: "test" } } as ExtensionContext;
   const turn = (tools: string[]) => handlers.get("turn_end")!({ toolResults: tools.map((toolName) => ({ toolName })) }, ctx);
   return { configStore, internals, reload, random, save, turn, appendEntry, handlers, ctx };
 }

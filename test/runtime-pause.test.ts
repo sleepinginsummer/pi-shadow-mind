@@ -87,6 +87,7 @@ it("关闭仍取消实际任务，迟到的结束与报告在关闭及恢复后�
   expect(h.appendEntry).not.toHaveBeenCalled();
   expect(h.sendMessage).not.toHaveBeenCalled();
   await h.command("resume");
+  h.appendEntry.mockClear();
   h.internal.handleRunEnd("old", shadow, { reason: "aborted", durationMs: 1, toolNames: [], missingTools: [], toolCalls: 0, toolFailures: 0, toolStats: [], usage: zeroUsage() });
   h.internal.acceptReport(report);
   await h.internal.deliverReports([report]);
@@ -108,7 +109,12 @@ it.each([false, true])("运行异常在关闭恢复后拒绝时丢弃，当前�
   expect(h.internal.active.size).toBe(1);
   h.appendEntry.mockClear();
   h.internal.recentEvents.length = 0;
-  if (restart) { await h.command("pause"); await h.command("resume"); }
+  if (restart) {
+    await h.command("pause");
+    await h.command("resume");
+    h.appendEntry.mockClear();
+    h.internal.recentEvents.length = 0;
+  }
   const slotAvailable = vi.spyOn(h.internal.completionReview, "slotAvailable");
   const complete = vi.spyOn(h.internal.completionReview, "complete");
   reject(new Error("late persistence failure"));

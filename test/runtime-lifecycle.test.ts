@@ -13,11 +13,16 @@ import { zeroUsage, type ShadowUsage } from "../src/usage.js";
 type EventHandler = (event: unknown, context: ExtensionContext) => unknown;
 
 interface RuntimeInternals {
+  updateStatus: (ctx: ExtensionContext) => void;
   active: Map<string, { shadow: ShadowDefinition; epoch: number }>;
   epoch: number;
   recentRuns: unknown[];
   sessionUsage: ShadowUsage;
+  sessionLifetime: { activate(): void };
+  configStore: { initialize: () => Promise<void> };
+  registry: { initialize: () => Promise<void> };
   usageStore: {
+    initialize: () => Promise<void>;
     add: (usage: ShadowUsage) => Promise<void>;
   };
   completionReview: {
@@ -69,8 +74,15 @@ function createRuntimeHarness() {
       handlers.set(name, handler);
     },
     getAllTools: () => [],
+    appendEntry: vi.fn(),
+    sendMessage: vi.fn(),
   } as unknown as ExtensionAPI);
   const internals = runtime as unknown as RuntimeInternals;
+  vi.spyOn(internals.configStore, "initialize").mockResolvedValue(undefined);
+  vi.spyOn(internals.registry, "initialize").mockResolvedValue(undefined);
+  vi.spyOn(internals.usageStore, "initialize").mockResolvedValue(undefined);
+  internals.updateStatus = vi.fn();
+  internals.sessionLifetime.activate();
   return { handlers, internals };
 }
 
@@ -328,6 +340,7 @@ describe("ShadowMindRuntime session lifecycle", () => {
       {},
       context,
     ) as Promise<void>;
+    await vi.waitFor(() => expect(finishRefresh).toBeTypeOf("function"));
     handlers.get("input")!({ source: "interactive" }, context);
     finishRefresh!({ shadows: [], diagnostics: [] });
     await pending;

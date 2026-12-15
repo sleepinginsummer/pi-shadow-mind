@@ -13,6 +13,7 @@ interface RuntimeInternals {
   latestContext?: ExtensionContext;
   abortAll: (reason: string) => void;
   updateStatus: (ctx: ExtensionContext) => void;
+  ensureSessionInitialized: (ctx: ExtensionContext) => Promise<{ ready: boolean }>;
 }
 
 describe("Shadow Mind shortcuts", () => {
@@ -26,6 +27,7 @@ describe("Shadow Mind shortcuts", () => {
       },
     } as unknown as ExtensionAPI);
     const internals = runtime as unknown as RuntimeInternals;
+    vi.spyOn(internals, "ensureSessionInitialized").mockResolvedValue({ ready: true });
     const abort = vi.spyOn(internals, "abortAll").mockImplementation(() => {});
     const status = vi
       .spyOn(internals, "updateStatus")
